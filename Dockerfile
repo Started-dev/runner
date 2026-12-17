@@ -1,7 +1,4 @@
-FROM node:20-alpine
-WORKDIR /app
-COPY package.json ./
-COPY src ./src
-ENV PORT=8787
-EXPOSE 8787
-CMD ["node", "src/server.js"]
+# Trusted workload image, not the Runner API service.
+FROM node:22-bookworm-slim
+USER 65532:65532
+WORKDIR /tmp

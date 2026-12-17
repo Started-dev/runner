@@ -1,0 +1,22 @@
+name: Runner CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  linux-docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm run check
+      - run: npm test
+      - run: docker pull node:22-bookworm-slim
+      - run: npm run test:docker
+      - name: Check for leaked execution containers
+        if: always()
+        run: test -z "$(docker ps -aq --filter label=dev.started.runner=preview)"
