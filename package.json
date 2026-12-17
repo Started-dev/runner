@@ -1,12 +1,23 @@
 {
   "name": "@started/runner",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
-    "test": "node --test src/*.test.js"
+    "test": "node --test src/*.test.js",
+    "check": "node --check src/index.js && node --check src/docker.js && node --check src/snapshot.js && node --check src/server.js",
+    "test:docker": "node --test test/docker.integration.js"
   },
-  "engines": { "node": ">=20" }
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ]
 }
