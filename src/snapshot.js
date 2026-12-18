@@ -11,11 +11,11 @@ export function safePath(relative){
  if(typeof relative!=='string'||relative.length>1024||relative.split('/').some(invalid))throw Error('Invalid or excluded snapshot path.');
  return relative.split('/');
 }
-function validateContents(content){
+function validateContents(content,max=limits.fileBytes){
  if(typeof content!=='string'||content.includes('\0'))throw Error('Snapshot supports UTF-8 text files only.');
- const bytes=Buffer.byteLength(content);if(bytes>limits.fileBytes)throw Error('Snapshot file exceeds size limit.');return bytes;
+ const bytes=Buffer.byteLength(content);if(bytes>max)throw Error('Snapshot file exceeds size limit.');return bytes;
 }
-export async function snapshot(root,{signal}={}){
+export async function snapshot(root,{signal,exclude}={}){
  root=await fs.realpath(root);if(!(await fs.stat(root)).isDirectory())throw Error('Workspace must be a directory.');
  const files=Object.create(null),queue=[root];let entries=0,bytes=0,count=0,excluded=0;
  while(queue.length){
@@ -23,7 +23,7 @@ export async function snapshot(root,{signal}={}){
   for await(const e of await fs.opendir(dir)){
    signal?.throwIfAborted();if(++entries>limits.entries)throw Error('Snapshot entry limit exceeded; select a smaller workspace.');
    const abs=path.join(dir,e.name),relative=path.relative(root,abs).split(path.sep).join('/');
-   if(invalid(e.name)||e.isSymbolicLink()){excluded++;continue;}
+   if(invalid(e.name)||e.isSymbolicLink()||exclude?.has(relative)){excluded++;continue;}
    if(await fs.realpath(abs)!==abs){excluded++;continue;}
    const st=await fs.lstat(abs);
    if(st.isDirectory()){queue.push(abs);continue;}
@@ -45,10 +45,10 @@ export async function snapshot(root,{signal}={}){
  }
  return {files,excluded,bytes,count};
 }
-export async function stage(files){
+export async function stage(files,{fileBytes=limits.fileBytes,bytes:maxBytes=limits.bytes}={}){
  if(!files||typeof files!=='object'||Array.isArray(files))throw Error('Invalid snapshot files.');
  const pairs=Object.entries(files);if(pairs.length>limits.files)throw Error('Snapshot file limit exceeded.');
- let bytes=0;for(const [relative,content] of pairs){safePath(relative);bytes+=validateContents(content);if(bytes>limits.bytes)throw Error('Snapshot size limit exceeded.');}
+ let bytes=0;for(const [relative,content] of pairs){safePath(relative);bytes+=validateContents(content,fileBytes);if(bytes>maxBytes)throw Error('Snapshot size limit exceeded.');}
  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'started-run-'));const source=path.join(dir,'source');
  try{
   await fs.mkdir(source,{mode:0o755});await fs.chmod(source,0o755);

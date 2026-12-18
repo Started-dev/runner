@@ -7,7 +7,7 @@ permissions:
 jobs:
   linux-docker:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -16,6 +16,7 @@ jobs:
       - run: npm run check
       - run: npm test
       - run: docker pull node:22-bookworm-slim
+      - run: docker pull python:3.12-slim
       - run: npm run test:docker
       - name: Check for leaked execution containers
         if: always()
