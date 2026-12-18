@@ -2,7 +2,8 @@ import {createServer} from 'node:http';
 import {randomUUID,timingSafeEqual} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {gate} from './policy.js';
-import {commandArgs,createDockerRunner} from './docker.js';
+import {commandArgs,createDockerRunner,runnerVersion} from './docker.js';
+import {validateArtifactPaths} from './artifacts.js';
 import {limits,safePath} from './snapshot.js';
 
 const MAX_BODY=16*1024*1024;
@@ -23,7 +24,10 @@ function request(body){
  const files=body.files;if(!files||typeof files!=='object'||Array.isArray(files))throw Error('Invalid snapshot.');
  const pairs=Object.entries(files);let bytes=0;if(pairs.length>limits.files)throw Error('Snapshot file count exceeded.');
  for(const [p,value] of pairs){safePath(p);if(typeof value!=='string'||value.includes('\0')||Buffer.byteLength(value)>limits.fileBytes)throw Error('Invalid snapshot file.');bytes+=Buffer.byteLength(value);if(bytes>limits.bytes)throw Error('Snapshot size exceeded.');}
- return {program,args,files};
+ const artifacts=body.artifacts===undefined?undefined:validateArtifactPaths(body.artifacts);
+ // A dependency install is network access: the caller must confirm the exact cache key returned by POST /v1/plans.
+ if(body.dependencies!==undefined&&(!body.dependencies||typeof body.dependencies!=='object'||typeof body.dependencies.key!=='string'||!['cached','network'].includes(body.dependencies.install)))throw Error('Invalid dependency approval.');
+ return {program,args,files,artifacts,plan:body.dependencies};
 }
 export function createRunnerServer({secret,runner=createDockerRunner()}={}){
  if(typeof secret!=='string'||secret.length<24)throw Error('Configure RUNNER_SHARED_SECRET (at least 24 characters).');
@@ -33,7 +37,11 @@ export function createRunnerServer({secret,runner=createDockerRunner()}={}){
    const url=new URL(req.url,'http://127.0.0.1');
    if(req.method==='GET'&&url.pathname==='/health')return reply(res,200,{ok:true,executionReady:'unverified'});
    if(!equal(req.headers.authorization,'Bearer '+secret))return reply(res,401,{error:'Unauthorized.'});
-   if(req.method==='GET'&&url.pathname==='/fingerprint')return reply(res,200,{version:'0.3.0',backend:'docker-snapshot',network:false,executionReady:'unverified'});
+   if(req.method==='GET'&&url.pathname==='/fingerprint')return reply(res,200,{version:runnerVersion,backend:'docker-snapshot',network:false,dependencies:Boolean(runner.capabilities?.dependencies),artifacts:Boolean(runner.capabilities?.artifacts),executionReady:'unverified'});
+   if(req.method==='POST'&&url.pathname==='/v1/plans'){
+    let body;try{body=await readJson(req);if(!body?.files||typeof body.files!=='object'||Array.isArray(body.files))throw Error('Invalid snapshot.');}catch(e){return reply(res,e.status||400,{error:e.message});}
+    try{return reply(res,200,{dependencies:runner.plan?await runner.plan({files:body.files}):null});}catch(e){return reply(res,400,{error:String(e.message).slice(0,500)});}
+   }
    if(req.method==='POST'&&url.pathname==='/v1/sessions'){
     if(active)return reply(res,429,{error:'Runner busy.'});
     active=true;let input;
@@ -46,10 +54,16 @@ export function createRunnerServer({secret,runner=createDockerRunner()}={}){
     finally{session.finishedAt=new Date().toISOString();active=false;}})();
     return;
    }
+   const download=url.pathname.match(/^\/v1\/sessions\/([a-f0-9-]{36})\/artifacts\/(.+)$/);
+   if(download&&req.method==='GET'){
+    const session=sessions.get(download[1]),exported=session?.result?.artifacts;let relative;try{relative=decodeURIComponent(download[2]);}catch{return reply(res,400,{error:'Invalid path.'});}
+    if(!exported?.id||!runner.readArtifact||!exported.files.some(f=>f.path===relative))return reply(res,404,{error:'Not found.'});
+    try{const data=await runner.readArtifact(exported.id,relative);res.writeHead(200,{'content-type':'application/octet-stream','content-length':data.length,'cache-control':'no-store','x-content-type-options':'nosniff'});return res.end(data);}catch{return reply(res,404,{error:'Not found.'});}
+   }
    const match=url.pathname.match(/^\/v1\/sessions\/([a-f0-9-]{36})$/);
    if(match){const session=sessions.get(match[1]);if(!session)return reply(res,404,{error:'Not found.'});
     if(req.method==='DELETE'){if(session.status==='running')session.controller.abort();return reply(res,202,{id:session.id,status:session.status});}
-    if(req.method==='GET'){const {controller,...view}=session;return reply(res,200,{...view,exitCode:view.result?.code??null});}
+    if(req.method==='GET'){const {controller,...view}=session;const artifacts=view.result?.artifacts;return reply(res,200,{...view,...(artifacts?.directory?{result:{...view.result,artifacts:{id:artifacts.id,files:artifacts.files,bytes:artifacts.bytes,skipped:artifacts.skipped,missing:artifacts.missing}}}:{}),exitCode:view.result?.code??null});}
    }
    reply(res,404,{error:'Not found.'});
   }catch(e){if(!res.headersSent)reply(res,500,{error:'Runner request failed.'});}
@@ -57,7 +71,7 @@ export function createRunnerServer({secret,runner=createDockerRunner()}={}){
  server.requestTimeout=20000;server.headersTimeout=10000;return server;
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
- const runner=createDockerRunner({image:process.env.RUNNER_IMAGE||undefined});
+ const runner=createDockerRunner({image:process.env.RUNNER_IMAGE||undefined,...(process.env.RUNNER_DEPENDENCY_CACHE?{dependencies:{cacheDir:process.env.RUNNER_DEPENDENCY_CACHE,caFile:process.env.RUNNER_CA_FILE||undefined}}:{}),...(process.env.RUNNER_ARTIFACT_DIR?{artifactDir:process.env.RUNNER_ARTIFACT_DIR}:{})});
  const server=createRunnerServer({secret:process.env.RUNNER_SHARED_SECRET,runner});
  server.listen(Number(process.env.PORT||8787),'127.0.0.1',()=>console.log('[runner] local Docker execution service'));
 }
