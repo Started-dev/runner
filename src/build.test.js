@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {createDockerRunner,containerArgs,installArgs} from './docker.js';
 import {detectDependencies,filesReader,cacheKey} from './dependencies.js';
-import {parseTar,validateArtifactPaths} from './artifacts.js';
+import {parseTar,validateArtifactPaths,artifactStore} from './artifacts.js';
 import {createRunnerServer} from './server.js';
 async function unseal(p){try{const st=await fs.lstat(p);if(st.isDirectory()&&!st.isSymbolicLink()){await fs.chmod(p,0o700);for(const e of await fs.readdir(p))await unseal(path.join(p,e));}}catch{}}
 const temp=async t=>{const p=await fs.mkdtemp(path.join(os.tmpdir(),'runner-build-'));t.after(async()=>{await unseal(p);await fs.rm(p,{recursive:true,force:true});});return p;};
@@ -89,4 +89,35 @@ test('HTTP API plans dependencies, requires explicit approval key, and serves on
  const file=await fetch(url+'/v1/sessions/'+id+'/artifacts/dist%2Fa.js',{headers:auth});assert.equal(file.status,200);assert.equal(await file.text(),'A');
  assert.equal((await fetch(url+'/v1/sessions/'+id+'/artifacts/..%2F..%2Fetc%2Fpasswd',{headers:auth})).status,404);assert.equal((await fetch(url+'/v1/sessions/'+id+'/artifacts/dist%2Fa.js')).status,401);
  const fp=await (await fetch(url+'/fingerprint',{headers:auth})).json();assert.equal(fp.version,'0.4.0');assert.equal(fp.artifacts,true);
+});
+
+test('large lockfile uses dependency limits and a null approval cannot silently mount a new cache',async t=>{
+ const root=await temp(t),cacheDir=path.join(await temp(t),'cache');await fs.writeFile(path.join(root,'package.json'),pkg);await fs.writeFile(path.join(root,'package-lock.json'),lock+' '.repeat(600*1024));
+ const calls=[];const runner=createDockerRunner({dependencies:{cacheDir},invoke:async args=>{calls.push(args);if(args[0]==='inspect')return ok(JSON.stringify({Status:'exited',Running:false,ExitCode:0}));return ok();}});
+ const approved=await runner.plan({cwd:root});assert.equal(approved.install,'network');
+ await assert.rejects(runner.execute({cwd:root,program:'npm',args:['test'],plan:null}),/changed since review/);assert.equal(calls.length,0);
+ const result=await runner.execute({cwd:root,program:'npm',args:['test'],plan:approved});assert.equal(result.dependencies.cache,'installed');
+ await assert.rejects(runner.execute({cwd:root,program:'npm',args:['test'],plan:null}),/changed since review/);
+ assert.equal((await runner.plan({cwd:root})).install,'cached');
+});
+test('stores cannot create directories in a workspace, and cache aliases do not count as hits',async t=>{
+ const root=await temp(t);await fs.writeFile(path.join(root,'package.json'),pkg);await fs.writeFile(path.join(root,'package-lock.json'),lock);
+ const inside=path.join(root,'new','cache'),runner=createDockerRunner({dependencies:{cacheDir:inside}});
+ await assert.rejects(runner.plan({cwd:root}),/outside the workspace/);await assert.rejects(fs.access(path.join(root,'new')));
+ const store=artifactStore(path.join(root,'new','artifacts'));
+ await assert.rejects(store.write(tar([{name:'report',data:Buffer.from('a')}]),['report'],{workspace:root}),/outside the workspace/);await assert.rejects(fs.access(path.join(root,'new')));
+});
+test('strict tar EOF and portable paths; exported files cannot be read through symlinks or forged manifests',async t=>{
+ const stream=tar([{name:'dist/a',data:Buffer.from('a')}]);
+ assert.equal(parseTar(stream.subarray(0,-512),['dist']).complete,false);
+ assert.throws(()=>parseTar(Buffer.concat([stream,Buffer.from('unexpected')]),['dist']),/trailer/);
+ for(const name of ['dist/.kube/config','dist/.pypirc','dist/CON.txt','dist/file:stream','dist/file.'])assert.throws(()=>parseTar(tar([{name}]),['dist']),/unexpected path/);
+ assert.throws(()=>parseTar(tar([{name:'dist/A/x'},{name:'dist/a/y'}]),['dist']),/overlapping/);
+ assert.throws(()=>parseTar(tar([{name:'dist/a'},{name:'dist/a/b'}]),['dist']),/overlapping/);
+ const base=await temp(t),store=artifactStore(path.join(base,'exports')),result=await store.write(stream,['dist']);
+ assert.equal((await store.read(result.id,'dist/a')).toString(),'a');
+ const exported=path.join(result.directory,'dist','a'),outside=path.join(base,'outside');await fs.writeFile(outside,'a');await fs.unlink(exported);await fs.symlink(outside,exported);
+ await assert.rejects(store.read(result.id,'dist/a'),/regular store entry/);
+ const manifestPath=path.join(path.dirname(result.directory),'manifest.json'),manifest=JSON.parse(await fs.readFile(manifestPath,'utf8'));manifest.files[0].path='../../outside';await fs.writeFile(manifestPath,JSON.stringify(manifest));
+ await assert.rejects(store.read(result.id,'../../outside'),/Not found/);
 });

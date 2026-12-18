@@ -39,7 +39,7 @@ test('real Docker: approved artifacts are exported outside the workspace with ha
  const exported=await fs.readFile(path.join(r.artifacts.directory,'dist','app.js'));assert.equal(createHash('sha256').update(exported).digest('hex'),r.artifacts.files.find(f=>f.path==='dist/app.js').sha256);
  const manifest=JSON.parse(await fs.readFile(path.join(path.dirname(r.artifacts.directory),'manifest.json'),'utf8'));assert.equal(manifest.command.exitCode,3);
  await assert.rejects(fs.access(path.join(root,'dist')));await assert.rejects(fs.lstat(path.join(r.artifacts.directory,'dist','link')));
- const inside=createDockerRunner({artifactDir:path.join(root,'exports')});await fs.mkdir(path.join(root,'exports'));const bad=await inside.execute({cwd:root,program:'node',args:['build.js'],artifacts:['dist']});assert.match(bad.artifacts.error,/outside the workspace/);
+ const inside=createDockerRunner({artifactDir:path.join(root,'exports')});await fs.mkdir(path.join(root,'exports'));await assert.rejects(inside.execute({cwd:root,program:'node',args:['build.js'],artifacts:['dist']}),/outside the workspace/);
  await assert.rejects(createDockerRunner().execute({cwd:root,program:'node',args:['build.js'],artifacts:['dist']}),/not configured/);
 });
 

@@ -3,8 +3,8 @@ import {randomUUID} from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {snapshot,stage} from './snapshot.js';
-import {detectDependencies,directoryReader,filesReader,publicPlan,cacheKey,dependencyCache,installScript} from './dependencies.js';
-import {artifactStore,validateArtifactPaths,streamLimit} from './artifacts.js';
+import {detectDependencies,directoryReader,filesReader,publicPlan,cacheKey,dependencyCache,installScript,dependencyLimits} from './dependencies.js';
+import {artifactStore,validateArtifactPaths,streamLimit,outsideOf} from './artifacts.js';
 const DEFAULT_IMAGE='node:22-bookworm-slim';
 const socket='unix:///var/run/docker.sock';
 const maxOutput=24000;
@@ -82,41 +82,45 @@ export function createDockerRunner({image=DEFAULT_IMAGE,invoke=dockerCall,timeou
    if(cleanup.code!==0&&(created||!cleanup.output.includes('No such container')))throw Error('Container cleanup failed; inspect '+name+' before continuing.');
   }
  }
- async function resolveDependencies(read,approved){
+ async function resolveDependencies(detected,approved){
   if(!cache){if(approved&&approved.install!=='unsupported')throw Error('Dependency phase is not configured for this runner.');return null;}
-  const detected=await detectDependencies(read);
-  if(!detected||detected.unsupported){if(approved&&approved.install!=='unsupported')throw Error('Dependency manifest changed since review.');return null;}
+  if(!detected||detected.unsupported){if(approved!==undefined&&(detected?.unsupported?(approved?.install!=='unsupported'||approved.reason!==detected.unsupported):approved!==null))throw Error('Dependency manifest changed since review.');return null;}
   const key=cacheKey(detected,image);
-  if(approved&&(approved.install==='unsupported'||approved.key!==key))throw Error('Dependency manifest changed since review.');
+  if(approved!==undefined&&(!approved||!['network','cached'].includes(approved.install)||approved.key!==key))throw Error('Dependency manifest changed since review.');
   return {detected,key,cached:await cache.has(key)};
  }
  async function install(resolved,{signal}){
-  const {detected,key}=resolved,manifest=await stage(detected.files,{limitBytes:32*1024*1024}),output=await cache.begin(),user=sameUser();
+  const {detected,key}=resolved,manifest=await stage(detected.files,{fileBytes:dependencyLimits.lockBytes,bytes:dependencyLimits.manifestBytes+dependencyLimits.lockBytes}),user=sameUser();
+  let output;
   try{
+   output=await cache.begin();
    if(user==='65532:65532')await fs.chmod(output,0o777);
    const {execution,state}=await lifecycle(name=>installArgs({name,manifest:manifest.source,output,image,detected,user,caFile:dependencies.caFile,registry:dependencies.registry,memory:dependencies.memory,installBytes:dependencies.installBytes}),{signal,timeoutMs:installTimeoutMs});
    if(!state)throw Error('Dependency installation timed out.');
    if(state.ExitCode!==0)throw Error('Dependency installation failed (exit '+state.ExitCode+'): '+execution.output.slice(-2000));
    await fs.chmod(output,0o700);
    return await cache.commit(output,key,{ecosystem:detected.ecosystem,lockHash:detected.lockHash,image});
-  }catch(e){await cache.discard(output);throw e;}
+  }catch(e){if(output)await cache.discard(output);throw e;}
   finally{await manifest.cleanup();}
  }
- async function run({files,program,args,signal,read,plan:approved,artifacts,workspace}){
+ async function run({files,program,args,signal,detected,plan:approved,artifacts,workspace}){
   if(active)throw Error('Runner busy; retry after current command.');active=true;
   let staged;
   try{
    commandArgs(program,args);signal?.throwIfAborted();
    const exportPaths=artifacts===undefined?null:validateArtifactPaths(artifacts);
    if(exportPaths&&!store)throw Error('Artifact export is not configured for this runner.');
-   const resolved=await resolveDependencies(read??filesReader(files),approved);let dependencies=null,depEvidence;
+   if(workspace&&cache)await outsideOf(cache.dir,workspace);
+   if(workspace&&exportPaths)await outsideOf(store.dir,workspace);
+   const resolved=await resolveDependencies(detected===undefined&&cache?await detectDependencies(filesReader(files)):detected,approved);let dependencies=null,depEvidence;
    if(resolved){
     let location=resolved.cached?cache.location(resolved.key):null;
     if(!location){
      if(approved?.install!=='network')throw Error(approved?'Dependency cache missing since review; review the install again.':'Dependency installation requires an approved plan.');
      location=await install(resolved,{signal});
     }
-    const lock=resolved.detected.lockfile,linkLockfile=resolved.detected.ecosystem==='npm'&&!Object.hasOwn(files,lock);
+    const lock=resolved.detected.lockfile,linkLockfile=resolved.detected.ecosystem==='npm';
+    if(linkLockfile&&Object.hasOwn(files,lock)){files={...files};delete files[lock];}
     dependencies={ecosystem:resolved.detected.ecosystem,path:location,lockfile:lock,linkLockfile};
     depEvidence={ecosystem:resolved.detected.ecosystem,lockHash:resolved.detected.lockHash,cache:resolved.cached?'hit':'installed'};
    }
@@ -136,6 +140,7 @@ export function createDockerRunner({image=DEFAULT_IMAGE,invoke=dockerCall,timeou
  const runFiles=({files,program,args,signal,plan,artifacts})=>run({files,program,args,signal,plan,artifacts});
  async function plan({cwd,files,signal}={}){
   if(!cache)return null;signal?.throwIfAborted();
+  if(cwd)await outsideOf(cache.dir,cwd);
   const read=files?filesReader(files):directoryReader(await fs.realpath(cwd));
   const detected=await detectDependencies(read);if(!detected)return null;
   if(detected.unsupported)return publicPlan(detected,image);
@@ -143,10 +148,13 @@ export function createDockerRunner({image=DEFAULT_IMAGE,invoke=dockerCall,timeou
  }
  async function execute({program,args,cwd,signal,plan:approved,artifacts}){
   commandArgs(program,args);const root=await fs.realpath(cwd);
-  let exclude;
-  if(cache){const detected=await detectDependencies(directoryReader(root));if(detected?.ecosystem==='npm')exclude=new Set([detected.lockfile]);}
+  let exclude,detected;
+  if(cache){await outsideOf(cache.dir,root);detected=await detectDependencies(directoryReader(root));if(detected?.ecosystem==='npm')exclude=new Set([detected.lockfile]);}
   const snap=await snapshot(root,{signal,exclude});
-  const r=await run({files:snap.files,program,args,signal,read:directoryReader(root),plan:approved,artifacts,workspace:root});
+  // Bind the install plan to the captured manifest, not a second live read.
+  if(detected?.ecosystem&&snap.files[detected.manifest]!==detected.files[detected.manifest])throw Error('Dependency manifest changed during snapshot.');
+  if(cache&&!detected?.ecosystem){const captured=await detectDependencies(filesReader(snap.files));if(JSON.stringify(captured)!==JSON.stringify(detected))throw Error('Dependency manifest changed during snapshot.');}
+  const r=await run({files:snap.files,program,args,signal,detected,plan:approved,artifacts,workspace:root});
   return {...r,snapshot:{files:snap.count,excluded:snap.excluded,bytes:snap.bytes}};
  }
  execute.plan=plan;execute.capabilities={artifacts:Boolean(store),dependencies:Boolean(cache)};

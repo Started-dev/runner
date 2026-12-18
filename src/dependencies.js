@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {constants} from 'node:fs';
 import {createHash,randomUUID} from 'node:crypto';
+import {outsideOf} from './artifacts.js';
 
 // Dependency-aware isolation: a separate, reviewed install phase that receives only the manifest and lockfile,
 // runs with lifecycle scripts disabled, and produces a read-only cache that the offline command phase mounts.
@@ -83,9 +84,9 @@ export function publicPlan(detected,image,install){
 export function dependencyCache(dir){
  if(typeof dir!=='string'||!path.isAbsolute(dir))throw Error('Dependency cache directory must be an absolute path.');
  const location=key=>{if(!/^[a-f0-9]{64}$/.test(key))throw Error('Invalid dependency cache key.');return path.join(dir,key);};
- async function root(){await fs.mkdir(dir,{recursive:true,mode:0o700});const st=await fs.lstat(dir);if(!st.isDirectory()||st.isSymbolicLink())throw Error('Dependency cache must be a real directory.');return fs.realpath(dir);}
+ async function root(){return outsideOf(dir,undefined,{create:true});}
  async function has(key){
-  try{const marker=path.join(location(key),'.started-complete.json'),st=await fs.lstat(marker);if(!st.isFile()||st.isSymbolicLink())return false;const m=JSON.parse(await fs.readFile(marker,'utf8'));return m.key===key&&m.format===DEPENDENCY_FORMAT;}catch{return false;}
+  try{const base=await outsideOf(dir),entry=path.join(base,key),st=await fs.lstat(entry);if(!st.isDirectory()||st.isSymbolicLink()||await fs.realpath(entry)!==entry)return false;const text=await boundedText(entry,'.started-complete.json',4096);if(text===null)return false;const m=JSON.parse(text);return m.key===key&&m.format===DEPENDENCY_FORMAT;}catch{return false;}
  }
  async function begin(){const base=await root(),tmp=path.join(base,'.install-'+randomUUID());await fs.mkdir(tmp,{mode:0o700});return tmp;}
  async function seal(dirPath){
