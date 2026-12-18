@@ -7,7 +7,8 @@ import {createDockerRunner,containerArgs,installArgs} from './docker.js';
 import {detectDependencies,filesReader,cacheKey} from './dependencies.js';
 import {parseTar,validateArtifactPaths} from './artifacts.js';
 import {createRunnerServer} from './server.js';
-const temp=async t=>{const p=await fs.mkdtemp(path.join(os.tmpdir(),'runner-build-'));t.after(()=>fs.rm(p,{recursive:true,force:true}));return p;};
+async function unseal(p){try{const st=await fs.lstat(p);if(st.isDirectory()&&!st.isSymbolicLink()){await fs.chmod(p,0o700);for(const e of await fs.readdir(p))await unseal(path.join(p,e));}}catch{}}
+const temp=async t=>{const p=await fs.mkdtemp(path.join(os.tmpdir(),'runner-build-'));t.after(async()=>{await unseal(p);await fs.rm(p,{recursive:true,force:true});});return p;};
 const ok=(output='')=>({code:0,signal:null,output,timedOut:false,aborted:false});
 const lock=JSON.stringify({lockfileVersion:3,packages:{'':{dependencies:{a:'1.0.0'}},'node_modules/a':{version:'1.0.0',resolved:'https://registry.npmjs.org/a/-/a-1.0.0.tgz',integrity:'sha512-x'}}});
 const pkg=JSON.stringify({name:'x',dependencies:{a:'1.0.0'}});
