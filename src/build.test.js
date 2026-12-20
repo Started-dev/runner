@@ -88,7 +88,7 @@ test('HTTP API plans dependencies, requires explicit approval key, and serves on
  const view=await (await fetch(url+'/v1/sessions/'+id,{headers:auth})).json();assert.equal(view.result.artifacts.directory,undefined);assert.equal(view.result.artifacts.files[0].path,'dist/a.js');
  const file=await fetch(url+'/v1/sessions/'+id+'/artifacts/dist%2Fa.js',{headers:auth});assert.equal(file.status,200);assert.equal(await file.text(),'A');
  assert.equal((await fetch(url+'/v1/sessions/'+id+'/artifacts/..%2F..%2Fetc%2Fpasswd',{headers:auth})).status,404);assert.equal((await fetch(url+'/v1/sessions/'+id+'/artifacts/dist%2Fa.js')).status,401);
- const fp=await (await fetch(url+'/fingerprint',{headers:auth})).json();assert.equal(fp.version,'0.4.0');assert.equal(fp.artifacts,true);
+ const fp=await (await fetch(url+'/fingerprint',{headers:auth})).json();assert.equal(fp.version,'0.5.0');assert.equal(fp.artifacts,true);
 });
 
 test('large lockfile uses dependency limits and a null approval cannot silently mount a new cache',async t=>{
